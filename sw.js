@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "mi-despensa-shell-v1";
+const CACHE_NAME = "mi-despensa-shell-v2";
 const APP_SHELL = "./";
 
 self.addEventListener("install", event => {
@@ -22,16 +22,17 @@ self.addEventListener("activate", event => {
 });
 
 self.addEventListener("fetch", event => {
-  const request = event.request;
-  if (request.method !== "GET" || request.mode !== "navigate") return;
-
+  if (event.request.method !== "GET" || event.request.mode !== "navigate") return;
   event.respondWith((async () => {
-    const cached = await caches.match(APP_SHELL);
     try {
-      return await fetch(request);
-    } catch (error) {
-      if (cached) return cached;
-      throw error;
+      const response = await fetch(event.request);
+      if (response.ok) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(APP_SHELL, response.clone());
+      }
+      return response;
+    } catch {
+      return await caches.match(APP_SHELL) || Response.error();
     }
   })());
 });
