@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mi despensa</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#f4f4f0;color:#222}
+    header{background:#2e7d32;color:#fff;padding:14px;font-size:20px;font-weight:600}
+    main{padding:12px;max-width:600px;margin:auto}
+    button,.btn{padding:12px 16px;border:0;border-radius:8px;background:#2e7d32;color:#fff;font-size:16px;cursor:pointer;display:inline-block;text-align:center}
+    button.sec{background:#888}
+    select{padding:11px;font-size:16px;border:1px solid #bbb;border-radius:8px;background:#fff;max-width:100%}
+    input,textarea{padding:11px;font-size:16px;border:1px solid #bbb;border-radius:8px;box-sizing:border-box;min-width:0}
+    textarea{width:100%;height:110px;font-size:13px}
+    #reader{width:100%;margin:10px 0}
+    .card{background:#fff;border-radius:10px;padding:12px;margin:10px 0;box-shadow:0 1px 3px #0002}
+    .item{display:flex;gap:10px;align-items:center}
+    .item img{width:56px;height:56px;object-fit:contain;border-radius:6px;background:#eee;flex:none}
+    .item div{flex:1;min-width:0}
+    .exp{font-size:13px}
+    .warn{color:#e65100;font-weight:600}
+    .bad{color:#c62828;font-weight:600}
+    .row{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}
+    .row input{flex:1}
+    #message{min-height:1.4em;font-size:14px}
+    #photoInput{display:none}
+    .count{display:flex;align-items:center;gap:6px;margin-top:6px}
+    .count button{padding:4px 12px;font-size:18px}
+    .count input{width:56px;text-align:center;padding:6px}
+    #alerts{background:#fff3e0;border-left:4px solid #e65100;padding:8px 12px;border-radius:8px;margin:10px 0;font-size:14px}
+    #reader-file{display:none}
+  </style>
+</head>
+<body>
+<header>🥫 Mi despensa</header>
+<main>
+  <div class="row">
+    <button id="btnScan" type="button">📷 Escanear</button>
+    <button id="btnStop" class="sec" type="button" style="display:none">Parar</button>
+    <label class="btn" for="photoInput">🖼️ Foto del código</label>
+    <input id="photoInput" type="file" accept="image/*" capture="environment">
+  </div>
+  <div id="reader"></div>
+  <div id="reader-file"></div>
+  <p id="message" role="status" aria-live="polite"></p>
+
+  <div class="row">
+    <input id="manual" inputmode="numeric" placeholder="O escribe el código de barras">
+    <button id="btnManual" type="button">Buscar</button>
+  </div>
+
+  <div class="row">
+    <button id="btnNotif" class="sec" type="button">🔔 Activar avisos</button>
+  </div>
+  <div id="alerts" style="display:none"></div>
+
+  <div id="found" class="card" style="display:none"></div>
+
+  <h3>En la despensa</h3>
+  <div class="row">
+    <select id="sort" aria-label="Ordenar por">
+      <option value="exp-asc">Caducidad: más próxima</option>
+      <option value="exp-desc">Caducidad: más lejana</option>
+      <option value="name-asc">Nombre A–Z</option>
+      <option value="name-desc">Nombre Z–A</option>
+      <option value="brand-asc">Marca A–Z</option>
+      <option value="count-desc">Unidades: más a menos</option>
+      <option value="count-asc">Unidades: menos a más</option>
+      <option value="added-desc">Añadidos recientemente</option>
+      <option value="added-asc">Añadidos antiguamente</option>
+    </select>
+    <input id="search" type="search" placeholder="🔍 Buscar por nombre, marca o código" autocomplete="off">
+    <button id="btnCsv" class="sec" type="button">⬇️ CSV</button>
+  </div>
+  <div id="list"></div>
+
+  <details class="card">
+    <summary>Copia de seguridad</summary>
+    <p style="font-size:13px">Si el visor de Koder no conserva los datos, copia este texto y guárdalo; para restaurar, pégalo y pulsa Importar.</p>
+    <textarea id="backup" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="btnExport" type="button">Exportar</button>
+      <button id="btnImport" class="sec" type="button">Importar</button>
+    </div>
+  </details>
+</main>
+
+<script>
+"use strict";
+
+const KEY = "despensa_v1";
+const $ = id => document.getElementById(id);
+const SCRIPTS = [
+  "https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js",
+  "https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"
+];
+
+// Carga la librería con alternativa; no bloquea el resto de la app.
+const libReady = (async () => {
+  for (const src of SCRIPTS) {
+    try {
+      await new Promise((ok, ko) => {
+        const s = document.createElement("script");
+        s.src = src; s.onload = ok; s.onerror = ko;
+        document.head.appendChild(s);
+      });
+      if (typeof Html5Qrcode !== "undefined") return true;
+    } catch {}
+  }
+  return false;
+})();
+
+// Almacenamiento con respaldo en memoria (el visor de Koder puede bloquear localStorage).
+let memoryStore = null;
+function loadItems() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY) || "[]");
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return memoryStore || [];
+  }
+}
+
+let items = loadItems();
+let scanner = null;
+let current = null;
+let requestNumber = 0;
+let scanHandled = false;
+
+const save = () => {
+  memoryStore = items;
+  try {
+    localStorage.setItem(KEY, JSON.stringify(items));
+  } catch {
+    $("message").textContent = "No se pudo guardar de forma permanente. Usa «Copia de seguridad» para conservar los datos.";
+  }
+};
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[char]);
+}
+
+function safeImageUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+async function lookup(code) {
+  code = String(code).trim();
+  if (!code) {
+    $("message").textContent = "Escribe o escanea un código de barras.";
+    return;
+  }
+
+  const thisRequest = ++requestNumber;
+  current = null;
+  $("found").style.display = "block";
+  $("found").textContent = `Buscando ${code}…`;
+  $("message").textContent = "";
+
+  let product = {};
+  let lookupFailed = false;
+
+  try {
+    const fields = "product_name,brands,quantity,image_front_small_url,nutrition_grades";
+    const response = await fetch(
+      `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}?fields=${fields}`
+    );
+    if (!response.ok) throw new Error("Respuesta de red no válida");
+    const data = await response.json();
+    if (data.status === 1 && data.product) product = data.product;
+  } catch {
+    lookupFailed = true;
+  }
+
+  if (thisRequest !== requestNumber) return;
+
+  current = {
+    code,
+    name: product.product_name || "",
+    brand: product.brands || "",
+    qty: product.quantity || "",
+    img: safeImageUrl(product.image_front_small_url || ""),
+    nutri: product.nutrition_grades || ""
+  };
+
+  showFound(Boolean(current.name));
+  if (lookupFailed) {
+    $("message").textContent = "No se pudo consultar Open Food Facts. Puedes rellenar el producto igualmente.";
+  }
+}
+
+function showFound(foundInDatabase) {
+  const image = current.img ? `<img src="${esc(current.img)}" alt="">` : "";
+
+  $("found").innerHTML = `
+    <div class="item">
+      ${image}
+      <div>
+        <b>${foundInDatabase ? "Producto encontrado" : "Producto no encontrado: rellena los datos"}</b><br>
+        <small>${esc(current.code)}</small>
+      </div>
+    </div>
+    <div class="row"><input id="fName" placeholder="Nombre" value="${esc(current.name)}"></div>
+    <div class="row">
+      <input id="fBrand" placeholder="Marca" value="${esc(current.brand)}">
+      <input id="fQty" placeholder="Cantidad" value="${esc(current.qty)}">
+    </div>
+    <div class="row">
+      <label for="fCount" style="align-self:center">Unidades:</label>
+      <input id="fCount" type="number" min="1" step="1" value="1" inputmode="numeric">
+    </div>
+    <div class="row">
+      <label for="fExp" style="align-self:center">Caduca:</label>
+      <input id="fExp" type="date">
+    </div>
+    <div class="row">
+      <button id="btnAdd" type="button">Añadir</button>
+      <button class="sec" id="btnCancel" type="button">Cancelar</button>
+    </div>`;
+
+  $("btnAdd").onclick = addItem;
+  $("btnCancel").onclick = () => {
+    $("found").style.display = "none";
+    current = null;
+  };
+}
+
+function addItem() {
+  if (!current) return;
+  items.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    code: current.code,
+    name: $("fName").value.trim() || "Sin nombre",
+    brand: $("fBrand").value.trim(),
+    qty: $("fQty").value.trim(),
+    img: current.img,
+    nutri: current.nutri,
+    count: Math.max(1, parseInt($("fCount").value, 10) || 1),
+    exp: $("fExp").value
+  });
+  save();
+  render();
+  checkExpiries();
+  $("found").style.display = "none";
+  current = null;
+}
+
+function daysUntil(dateString, today) {
+  const [year, month, day] = dateString.split("-").map(Number);
+  const expiry = Date.UTC(year, month - 1, day);
+  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.round((expiry - todayUtc) / 864e5);
+}
+
+const SORT_KEY = "despensa_sort_v1";
+const collator = new Intl.Collator("es", { sensitivity: "base", numeric: true });
+
+function sortedItems() {
+  const [field, dir] = $("sort").value.split("-");
+  const sign = dir === "desc" ? -1 : 1;
+  const addedTime = i => parseInt(String(i.id), 10) || 0;
+  const cmp = {
+    exp: (a, b) => {
+      if (!a.exp && !b.exp) return 0;
+      if (!a.exp) return 1;
+      if (!b.exp) return -1;
+      return sign * a.exp.localeCompare(b.exp);
+    },
+    name: (a, b) => sign * collator.compare(a.name || "", b.name || ""),
+    brand: (a, b) => sign * collator.compare(a.brand || "", b.brand || ""),
+    count: (a, b) => sign * ((Number(a.count) || 1) - (Number(b.count) || 1)),
+    added: (a, b) => sign * (addedTime(a) - addedTime(b))
+  }[field];
+  return [...items].sort((a, b) => cmp(a, b) || collator.compare(a.name || "", b.name || ""));
+}
+
+function render() {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const q = ($("search").value || "").trim().toLowerCase();
+  const visible = q
+    ? sortedItems().filter(i => [i.name, i.brand, i.code, i.qty].some(v => String(v ?? "").toLowerCase().includes(q)))
+    : sortedItems();
+
+  $("list").innerHTML = visible.length
+    ? visible.map(item => {
+        let expiryText = "";
+        let expiryClass = "";
+        if (item.exp) {
+          const days = daysUntil(item.exp, today);
+          expiryClass = days < 0 ? "bad" : days <= 3 ? "warn" : "";
+          expiryText = days < 0
+            ? `Caducado hace ${-days} d`
+            : days === 0
+              ? "Caduca hoy"
+              : `Caduca en ${days} d (${esc(item.exp)})`;
+        }
+        const image = safeImageUrl(item.img)
+          ? `<img src="${esc(safeImageUrl(item.img))}" alt="">`
+          : `<img alt="">`;
+        return `
+          <div class="card item">
+            ${image}
+            <div>
+              <b>${esc(item.name || "Sin nombre")}</b><br>
+              <small>${esc(item.brand)} ${esc(item.qty)}</small><br>
+              <span class="exp ${expiryClass}">${expiryText}</span>
+              <div class="count">
+                <button class="sec" type="button" data-dec="${esc(item.id)}" aria-label="Quitar una unidad">−</button>
+                <input type="number" min="0" step="1" inputmode="numeric" value="${Number(item.count) || 1}" data-count="${esc(item.id)}" aria-label="Unidades">
+                <button class="sec" type="button" data-inc="${esc(item.id)}" aria-label="Añadir una unidad">+</button>
+              </div>
+            </div>
+            <button class="sec" type="button" data-remove="${esc(item.id)}" aria-label="Eliminar producto">✕</button>
+          </div>`;
+      }).join("")
+    : (items.length ? "<p>Ningún producto coincide con la búsqueda.</p>" : "<p>Vacía. Escanea tu primer producto.</p>");
+}
+
+function setCount(id, n) {
+  const item = items.find(i => String(i.id) === id);
+  if (!item) return;
+  n = Math.max(0, Math.floor(Number(n)) || 0);
+  if (n === 0 && !confirm(`Quedan 0 unidades de «${item.name}». ¿Eliminar el producto?`)) {
+    render();
+    return;
+  }
+  if (n === 0) return removeItem(id);
+  item.count = n;
+  save();
+  render();
+}
+
+function removeItem(id) {
+  items = items.filter(item => String(item.id) !== id);
+  save();
+  render();
+}
+
+async function stopScan() {
+  const activeScanner = scanner;
+  scanner = null;
+  try {
+    if (activeScanner) {
+      await activeScanner.stop();
+      activeScanner.clear();
+    }
+  } catch {}
+  $("btnScan").style.display = "";
+  $("btnStop").style.display = "none";
+}
+
+async function startScan() {
+  if (!(await libReady)) {
+    $("message").textContent = "No se pudo cargar el lector (¿sin conexión?). Usa el campo manual.";
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.isSecureContext) {
+    $("message").textContent = "El visor de Koder no permite la cámara en directo. Usa «Foto del código» o el campo manual.";
+    return;
+  }
+
+  $("message").textContent = "";
+  $("btnScan").style.display = "none";
+  $("btnStop").style.display = "";
+  scanner = new Html5Qrcode("reader");
+  scanHandled = false;
+
+  try {
+    await scanner.start(
+      { facingMode: "environment" },
+      {
+        fps: 10,
+        qrbox: { width: 260, height: 140 },
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.EAN_13,
+          Html5QrcodeSupportedFormats.EAN_8,
+          Html5QrcodeSupportedFormats.UPC_A,
+          Html5QrcodeSupportedFormats.UPC_E
+        ]
+      },
+      async code => {
+        if (scanHandled) return;
+        scanHandled = true;
+        await stopScan();
+        await lookup(code);
+      }
+    );
+  } catch {
+    $("message").textContent = "No se pudo abrir la cámara. Usa «Foto del código» o el campo manual.";
+    await stopScan();
+  }
+}
+
+// Alternativa sin cámara en directo: leer el código desde una foto.
+async function scanPhoto(file) {
+  if (!file) return;
+  if (!(await libReady)) {
+    $("message").textContent = "No se pudo cargar el lector (¿sin conexión?). Usa el campo manual.";
+    return;
+  }
+  $("message").textContent = "Leyendo imagen…";
+  try {
+    const reader = new Html5Qrcode("reader-file");
+    const code = await reader.scanFile(file, false);
+    try { reader.clear(); } catch {}
+    $("message").textContent = "";
+    await lookup(code);
+  } catch {
+    $("message").textContent = "No se detectó ningún código. Prueba con una foto más nítida o escríbelo a mano.";
+  }
+}
+
+$("btnScan").onclick = startScan;
+$("btnStop").onclick = stopScan;
+$("btnManual").onclick = () => lookup($("manual").value);
+$("manual").addEventListener("keydown", event => {
+  if (event.key === "Enter") lookup($("manual").value);
+});
+$("photoInput").addEventListener("change", event => {
+  scanPhoto(event.target.files[0]);
+  event.target.value = "";
+});
+$("list").addEventListener("click", event => {
+  const t = event.target;
+  const rm = t.closest("[data-remove]");
+  if (rm) return removeItem(rm.dataset.remove);
+  const inc = t.closest("[data-inc]");
+  const dec = t.closest("[data-dec]");
+  const find = id => items.find(i => String(i.id) === id);
+  if (inc) { const i = find(inc.dataset.inc); if (i) setCount(inc.dataset.inc, (Number(i.count) || 1) + 1); }
+  if (dec) { const i = find(dec.dataset.dec); if (i) setCount(dec.dataset.dec, (Number(i.count) || 1) - 1); }
+});
+$("list").addEventListener("change", event => {
+  const input = event.target.closest("[data-count]");
+  if (input) setCount(input.dataset.count, input.value);
+});
+$("btnExport").onclick = () => {
+  $("backup").value = JSON.stringify(items);
+  $("backup").select();
+};
+$("btnImport").onclick = () => {
+  try {
+    const data = JSON.parse($("backup").value);
+    if (!Array.isArray(data)) throw new Error();
+    items = data;
+    save();
+    render();
+    $("message").textContent = "Datos importados.";
+  } catch {
+    $("message").textContent = "El texto de la copia no es válido.";
+  }
+};
+
+// ---- Avisos de caducidad (14 días antes) ----
+const NOTIFY_DAYS = 14;
+const NOTIFIED_KEY = "despensa_notified_v1";
+
+function loadNotified() {
+  try { return JSON.parse(localStorage.getItem(NOTIFIED_KEY) || "{}"); } catch { return {}; }
+}
+
+function updateNotifButton() {
+  const b = $("btnNotif");
+  if (!("Notification" in window)) {
+    b.textContent = "🔔 Avisos no disponibles aquí";
+    b.disabled = true;
+  } else if (Notification.permission === "granted") {
+    b.textContent = "🔔 Avisos activados";
+  } else if (Notification.permission === "denied") {
+    b.textContent = "🔕 Avisos bloqueados en el navegador";
+  } else {
+    b.textContent = "🔔 Activar avisos";
+  }
+}
+
+async function checkExpiries() {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const due = items.filter(i => i.exp && daysUntil(i.exp, today) <= NOTIFY_DAYS)
+                   .sort((a, b) => a.exp.localeCompare(b.exp));
+
+  const box = $("alerts");
+  if (due.length) {
+    box.style.display = "block";
+    box.innerHTML = `<b>Caducan en ${NOTIFY_DAYS} días o menos:</b><br>` + due.map(i => {
+      const d = daysUntil(i.exp, today);
+      return `${esc(i.name)} — ${d < 0 ? "caducado" : d === 0 ? "hoy" : `en ${d} d`}`;
+    }).join("<br>");
+  } else {
+    box.style.display = "none";
+  }
+
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+
+  const notified = loadNotified();
+  const stamp = today.toISOString().slice(0, 10);
+  const fresh = due.filter(i => notified[i.id] !== stamp);
+  if (!fresh.length) return;
+
+  const title = fresh.length === 1 ? `Caduca pronto: ${fresh[0].name}` : `${fresh.length} productos caducan pronto`;
+  const body = fresh.map(i => `${i.name} (${i.exp})`).join("\n");
+  try {
+    const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+    if (reg) await reg.showNotification(title, { body });
+    else new Notification(title, { body });
+    fresh.forEach(i => { notified[i.id] = stamp; });
+    localStorage.setItem(NOTIFIED_KEY, JSON.stringify(notified));
+  } catch {}
+}
+
+$("btnNotif").onclick = async () => {
+  if (!("Notification" in window)) return;
+  try { await Notification.requestPermission(); } catch {}
+  updateNotifButton();
+  checkExpiries();
+};
+
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkExpiries(); });
+
+try { $("sort").value = localStorage.getItem(SORT_KEY) || "exp-asc"; } catch {}
+if (!$("sort").value) $("sort").value = "exp-asc";
+$("sort").addEventListener("change", () => {
+  try { localStorage.setItem(SORT_KEY, $("sort").value); } catch {}
+  render();
+});
+$("search").addEventListener("input", render);
+
+function csvCell(v) {
+  let s = String(v ?? "");
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+async function exportCsv() {
+  if (!items.length) {
+    $("message").textContent = "No hay productos que exportar.";
+    return;
+  }
+  const head = ["Código", "Nombre", "Marca", "Cantidad", "Unidades", "Caducidad", "Nutri-Score"];
+  const rows = sortedItems().map(i => [i.code, i.name, i.brand, i.qty, Number(i.count) || 1, i.exp, i.nutri]);
+  const csv = "\uFEFF" + [head, ...rows].map(r => r.map(csvCell).join(";")).join("\r\n");
+  const name = `despensa-${new Date().toISOString().slice(0, 10)}.csv`;
+  const fallback = () => {
+    $("backup").value = csv;
+    const d = document.querySelector("details");
+    if (d) d.open = true;
+    $("backup").scrollIntoView({ block: "center" });
+    $("backup").select();
+    $("message").textContent = "No se pudo crear el archivo. Copia el texto de «Copia de seguridad» y pégalo en un archivo nuevo .csv en Koder.";
+  };
+  try {
+    const file = new File([csv], name, { type: "text/csv" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: name });
+      $("message").textContent = "Elige «Guardar en Archivos» o «Koder» en el menú.";
+      return;
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+  }
+  try {
+    const a = document.createElement("a");
+    a.href = "data:text/csv;charset=utf-8," + encodeURIComponent(csv);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    $("message").textContent = "CSV generado.";
+  } catch {
+    fallback();
+  }
+}
+$("btnCsv").onclick = exportCsv;
+
+render();
+updateNotifButton();
+checkExpiries();
+</script>
+</body>
+</html>
